@@ -51,8 +51,45 @@ function cleanText(s) {
 export function getLeaderboard(view, page) {
   if (!VIEWS.has(view)) throw new UpstreamError(400, `view must be one of ${[...VIEWS].join(', ')}`);
   return cached(`board:${view}:${page}`, 60_000, async () => {
-    const data = await fetchUpstream(`/api/skills/${view}/${page}`, 'json');
-    return { view, page, hasMore: Boolean(data.hasMore), skills: (data.skills ?? []).map(toSkill) };
+    let failure = null;
+    try {
+      const data = await fetchUpstream(`/api/skills/${view}/${page}`, 'json');
+      const skills = (data.skills ?? []).map(toSkill);
+      if (skills.length > 0 || page > 0) {
+        const board = { view, page, hasMore: Boolean(data.hasMore), skills };
+        if (page === 0) lastGoodBoards.set(view, board);
+        return board;
+      }
+    } catch (err) {
+      if (page > 0) throw err;
+      failure = err;
+    }
+
+    // skills.sh sometimes serves an empty first page while search keeps working.
+    console.warn(`leaderboard ${view} unavailable upstream: ${failure?.message ?? 'empty list'}`);
+    const lastGood = lastGoodBoards.get(view);
+    if (lastGood) return { ...lastGood, hasMore: false, stale: true };
+    if (view === 'all-time') {
+      const skills = await getPopularFromSearch();
+      if (skills.length > 0) return { view, page, hasMore: false, stale: true, skills };
+    }
+    throw new UpstreamError(503, 'skills.sh is not returning this list right now. Try again later, or use search or a topic.');
+  });
+}
+
+const lastGoodBoards = new Map();
+const FALLBACK_QUERIES = ['skill', 'agent', 'design', 'react', 'ai', 'test', 'data', 'code'];
+
+function getPopularFromSearch() {
+  return cached('popular-from-search', 10 * 60_000, async () => {
+    const results = await Promise.allSettled(FALLBACK_QUERIES.map((q) => search(q)));
+    const byId = new Map();
+    for (const r of results) {
+      if (r.status !== 'fulfilled') continue;
+      for (const s of r.value.skills) byId.set(s.id, s);
+    }
+    if (byId.size === 0) throw new UpstreamError(503, 'skills.sh is unavailable right now. Try again later.');
+    return [...byId.values()].sort((a, b) => (b.installs ?? 0) - (a.installs ?? 0));
   });
 }
 
